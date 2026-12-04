@@ -1,6 +1,6 @@
 from ..datatypes.pyfile import PyFile
 from ..datatypes.pypackage import PyPackage
-from ..utils import format
+from ..utils import format, purge
 from ..utils.struct.style import style
 from ..utils.web import parse
 
@@ -56,6 +56,10 @@ class FileDatabaseMethods:
             return max_order + 1
         else:
             return 0
+
+    @style.inner
+    def _placeholders(self, seq):
+        return ("?," * len(seq))[:-1]
 
     @style.queue
     def add_link(self, url, name, plugin, package):
@@ -182,6 +186,40 @@ class FileDatabaseMethods:
 
         return data
 
+    @style.inner
+    def _format_link(self, r):
+        return {
+            "id": r[0],
+            "url": r[1],
+            "name": r[2],
+            "size": r[3],
+            "format_size": format.size(r[3]),
+            "status": r[4],
+            "statusmsg": self.pyload.files.status_msg[r[4]],
+            "error": r[5],
+            "plugin": r[6],
+            "package": r[7],
+            "order": r[8],
+        }
+
+    @style.inner
+    def _format_package(self, r):
+        return PyPackage(self.pyload.files, r[0], *r[1:])
+
+    @style.queue
+    def get_links_data(self, ids):
+        """
+        get links information as dict for multiple ids.
+        """
+        if not ids:
+            return {}
+        placeholders = self._placeholders(ids)
+        self.c.execute(
+            f"SELECT id,url,name,size,status,error,plugin,package,linkorder FROM links WHERE id IN ({placeholders})",
+            [str(x) for x in ids],
+        )
+        return {r[0]: self._format_link(r) for r in self.c}
+
     @style.queue
     def get_link_data(self, id):
         """
@@ -265,7 +303,7 @@ class FileDatabaseMethods:
             data,
         )
         urls = [x[3] for x in data]
-        placeholders = ("?," * len(urls))[:-1]  # Create a parameterized query with the correct number of placeholders
+        placeholders = self._placeholders(urls)
         self.c.execute(f"SELECT id FROM links WHERE url IN ({placeholders})", urls)
 
         ids = [int(row[0]) for row in self.c.fetchall()]
@@ -355,12 +393,62 @@ class FileDatabaseMethods:
             )
 
     @style.async_
+    def restart_files(self, ids):
+        if not ids:
+            return
+        placeholders = self._placeholders(ids)
+        self._restart_links(
+            f"SELECT id,url FROM links WHERE id IN ({placeholders})",
+            [str(x) for x in ids],
+        )
+
+    @style.async_
     def restart_file(self, id):
-        self.c.execute('UPDATE links SET status=3,error="" WHERE id=?', (str(id),))
+        self._restart_links("SELECT id,url FROM links WHERE id=?", (str(id),))
+
+    @style.async_
+    def restart_packages(self, ids):
+        if not ids:
+            return
+        placeholders = self._placeholders(ids)
+        self._restart_links(
+            f"SELECT id,url FROM links WHERE package IN ({placeholders})",
+            [str(x) for x in ids],
+        )
 
     @style.async_
     def restart_package(self, id):
-        self.c.execute("UPDATE links SET status=3 WHERE package=?", (str(id),))
+        self._restart_links(
+            "SELECT id,url FROM links WHERE package=?",
+            (str(id),),
+        )
+
+    @style.inner
+    def _restart_links(self, query, params):
+        with self.conn:
+            self.c.execute(query, params)
+            updates = [
+                (purge.name(url, sep=""), str(id))
+                for id, url in self.c.fetchall()
+            ]
+            self.c.executemany(
+                'UPDATE links SET status=3,error="",name=? WHERE id=?',
+                updates,
+            )
+
+    @style.queue
+    def get_packages(self, ids):
+        """
+        return dict of package instances from ids.
+        """
+        if not ids:
+            return {}
+        placeholders = self._placeholders(ids)
+        self.c.execute(
+            f"SELECT id,name,folder,site,password,queue,packageorder FROM packages WHERE id IN ({placeholders})",
+            [str(x) for x in ids],
+        )
+        return {r[0]: self._format_package(r) for r in self.c}
 
     @style.queue
     def get_package(self, id):
@@ -368,13 +456,13 @@ class FileDatabaseMethods:
         return package instance from id.
         """
         self.c.execute(
-            "SELECT name,folder,site,password,queue,packageorder FROM packages WHERE id=?",
+            "SELECT id,name,folder,site,password,queue,packageorder FROM packages WHERE id=?",
             (str(id),),
         )
         r = self.c.fetchone()
         if not r:
             return None
-        return PyPackage(self.pyload.files, id, *r)
+        return self._format_package(r)
 
     # ----------------------------------------------------------------------
     @style.queue
@@ -401,8 +489,8 @@ class FileDatabaseMethods:
         # plugins which are processed in collector
         pre = ("DLC", "TXT", "CCF", "RSDF")
 
-        placeholders_occupied = ("?," * len(occupied))[:-1]
-        placeholders_pre = ("?," * len(pre))[:-1]
+        placeholders_occupied = self._placeholders(occupied)
+        placeholders_pre = self._placeholders(pre)
         self.c.execute(
             f"""
             SELECT l.id FROM links as l
@@ -421,7 +509,7 @@ class FileDatabaseMethods:
         """
         returns pyfile ids with suited plugins.
         """
-        placeholders = ("?," * len(plugins))[:-1]
+        placeholders = self._placeholders(plugins)
         self.c.execute(
             f"""
             SELECT l.id FROM links as l
